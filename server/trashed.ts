@@ -3,10 +3,9 @@ import fsp from "fs/promises";
 import path from "path";
 import { readJsonFile, trashedPath } from "./fs-utils";
 
-// Paths moved to Trash after a scan settled. Folder views read the rewritten
-// children files and dirs.json, but nodes.ndjson can be gigabytes, so instead of
-// rewriting it its readers (search, file types, cleanup) skip anything at or
-// under one of these paths.
+// Paths moved to Trash. entries.bin is never rewritten, so every reader of it
+// (folder views, search, file types, cleanup) skips anything at or under one
+// of these paths; folder sizes and totals are corrected in dirs.bin.
 const cache = new Map<string, string[]>();
 
 export async function readTrashed(id: string): Promise<string[]> {

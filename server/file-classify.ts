@@ -1,6 +1,4 @@
-import fs from "fs";
 import path from "path";
-import readline from "readline";
 import type {
   FileCategory,
   FileClassification,
@@ -12,9 +10,9 @@ import type {
   ScanNode,
   TopFilesResponse
 } from "../shared/types";
-import { clampInt, nodesPath } from "./fs-utils";
+import { clampInt } from "./fs-utils";
 import { trashedFilter } from "./trashed";
-import { getScanMeta } from "./scan-engine";
+import { forEachScanEntry, getScanMeta } from "./scan-engine";
 
 interface FileTypeDef {
   type: FileCategory;
@@ -126,17 +124,8 @@ export async function fileGroupsForScan(id: string, options: FileGroupsOptions =
   }
 
   const isTrashed = await trashedFilter(id);
-  const stream = fs.createReadStream(nodesPath(id), "utf8");
-  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  for await (const line of lines) {
-    if (!line) continue;
-    let node: ScanNode;
-    try {
-      node = JSON.parse(line) as ScanNode;
-    } catch {
-      continue;
-    }
-    if (!node || node.kind !== "file" || isTrashed(node.path)) continue;
+  await forEachScanEntry(id, (node) => {
+    if (!node || node.kind !== "file" || isTrashed(node.path)) return;
     const classification = classifyFileName(node.name || node.path);
     const summary = summaries.get(classification.type);
     if (summary) {
@@ -145,8 +134,8 @@ export async function fileGroupsForScan(id: string, options: FileGroupsOptions =
     }
     allSummary.count += 1;
     allSummary.totalSize += node.size || 0;
-    if (typeFilter !== "all" && classification.type !== typeFilter) continue;
-    if (extensionQuery && !classification.extension.includes(extensionQuery)) continue;
+    if (typeFilter !== "all" && classification.type !== typeFilter) return;
+    if (extensionQuery && !classification.extension.includes(extensionQuery)) return;
 
     const group = getGroup(classification);
     group.count += 1;
@@ -154,7 +143,7 @@ export async function fileGroupsForScan(id: string, options: FileGroupsOptions =
     if (includeFiles) {
       addTopFile(group.files, toFileRecord(node, classification), groupLimit);
     }
-  }
+  });
 
   const orderedGroups = Array.from(groups.values())
     .sort((a, b) => {
@@ -193,19 +182,10 @@ export async function filesForGroup(id: string, options: FilesForGroupOptions = 
   let group: FilesForGroupResponse["group"] | null = null;
 
   const isTrashed = await trashedFilter(id);
-  const stream = fs.createReadStream(nodesPath(id), "utf8");
-  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  for await (const line of lines) {
-    if (!line) continue;
-    let node: ScanNode;
-    try {
-      node = JSON.parse(line) as ScanNode;
-    } catch {
-      continue;
-    }
-    if (!node || node.kind !== "file" || isTrashed(node.path)) continue;
+  await forEachScanEntry(id, (node) => {
+    if (!node || node.kind !== "file" || isTrashed(node.path)) return;
     const classification = classifyFileName(node.name || node.path);
-    if (classification.groupKey !== key) continue;
+    if (classification.groupKey !== key) return;
     group = {
       key: classification.groupKey,
       extension: classification.extension,
@@ -217,7 +197,7 @@ export async function filesForGroup(id: string, options: FilesForGroupOptions = 
     totalCount += 1;
     totalSize += file.size;
     addTopFile(files, file, keep);
-  }
+  });
 
   return {
     scan: meta,
@@ -250,27 +230,18 @@ export async function topFilesForScan(id: string, options: TopFilesOptions = {})
   let totalSize = 0;
 
   const isTrashed = await trashedFilter(id);
-  const stream = fs.createReadStream(nodesPath(id), "utf8");
-  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  for await (const line of lines) {
-    if (!line) continue;
-    let node: ScanNode;
-    try {
-      node = JSON.parse(line) as ScanNode;
-    } catch {
-      continue;
-    }
-    if (!node || node.kind !== "file" || isTrashed(node.path)) continue;
+  await forEachScanEntry(id, (node) => {
+    if (!node || node.kind !== "file" || isTrashed(node.path)) return;
     const classification = classifyFileName(node.name || node.path);
-    if (key && classification.groupKey !== key) continue;
-    if (!key && typeFilter !== "all" && classification.type !== typeFilter) continue;
-    if (!key && extensionQuery && !classification.extension.includes(extensionQuery)) continue;
+    if (key && classification.groupKey !== key) return;
+    if (!key && typeFilter !== "all" && classification.type !== typeFilter) return;
+    if (!key && extensionQuery && !classification.extension.includes(extensionQuery)) return;
 
     const file = toFileRecord(node, classification);
     totalCount += 1;
     totalSize += file.size;
     addTopFile(files, file, limit);
-  }
+  });
 
   return { scan: meta, totalCount, totalSize, files, generatedAt: new Date().toISOString() };
 }

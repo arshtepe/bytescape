@@ -3,7 +3,6 @@ import fsp from "fs/promises";
 import os from "os";
 import path from "path";
 import crypto from "crypto";
-import readline from "readline";
 import { spawn } from "child_process";
 import { Worker } from "worker_threads";
 import type {
@@ -19,28 +18,36 @@ import type {
 import { broadcast } from "./broadcast";
 import { addTrashed, trashedFilter } from "./trashed";
 import {
-  childrenPath,
-  childrenRoot,
   clampInt,
   CRASH_ROOT,
-  dirsPath,
+  dirsIndexPath,
+  entriesPath,
   getKeepScans,
-  legacyDirsPath,
-  writeNdjsonAtomic,
   DEFAULT_SCAN_ROOT,
   errorsPath,
   freeBytes,
   inferKind,
-  nodesPath,
   normalizeScanPath,
   ownerPath,
   readJsonFile,
-  readNdjson,
   SCAN_ROOT,
   scanDir,
   setScanRoot,
   snapshotPath
 } from "./fs-utils";
+import {
+  addChunk,
+  childPath,
+  chunkHeader,
+  chunkOwners,
+  forEachEntry,
+  offsetsOf,
+  readDirsIndex,
+  readFolderEntries,
+  writeDirsIndex,
+  type ChunkOffsets,
+  type ScanIndex
+} from "./scan-store";
 
 export class ScanCancelled extends Error {
   constructor() {
@@ -49,11 +56,11 @@ export class ScanCancelled extends Error {
   }
 }
 
-// Scan data needs roughly this much per entry (two NDJSON copies of each
-// line) plus a small file per directory (one filesystem block each).
-// Measured: 1.95M entries / 362k dirs on C:\ came to about 2 GB.
-const BYTES_PER_ENTRY = 300;
-const BYTES_PER_DIR = 4096;
+// Scan data needs roughly this much per entry (a 19-byte record plus the
+// name, see scan-store.ts) and per folder (its dirs.bin record). Measured on a
+// home scan: 44 bytes per entry on average; this leaves room for long names.
+const BYTES_PER_ENTRY = 64;
+const BYTES_PER_DIR = 96;
 // Space required up front when there is no earlier scan of the same folder
 // to estimate from, and the floor the scan stops at while running, so the
 // scan never fills the drive (it is usually the drive being scanned).
@@ -101,6 +108,10 @@ export interface ScanJob {
   /** Ends the scan now (set by scanTree while it runs). */
   abort: (() => void) | null;
   dirs: Map<string, ScanNode>;
+  /** Where each folder's entries sit in entries.bin. */
+  chunks: Map<string, ChunkOffsets>;
+  /** Bytes of entries.bin known to be on disk; later chunks are still buffered. */
+  storedBytes: number;
   snapshotTimer: ReturnType<typeof setTimeout> | null;
   snapshotWrite: Promise<void>;
   lastBroadcastAt: number;
@@ -174,14 +185,14 @@ async function writeSnapshot(job: ScanJob, options: { includeDirs?: boolean } = 
   // Serializing the full dirs map is O(total directories); doing it on the
   // periodic snapshot made large scans quadratic. Live folder views read
   // job.dirs from memory (getScanStore), so the dirs file is only needed once
-  // the scan settles — write it on the final snapshot only.
+  // the scan settles: write it on the final snapshot only.
   await Promise.all([
     ...writes.map(async ([target, payload]) => {
       const tmp = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
       await fsp.writeFile(tmp, JSON.stringify(payload));
       await fsp.rename(tmp, target);
     }),
-    options.includeDirs ? writeNdjsonAtomic(dirsPath(job.id), job.dirs.values()) : Promise.resolve()
+    options.includeDirs ? writeDirsIndex(dirsIndexPath(job.id), { dirs: job.dirs, chunks: job.chunks }) : Promise.resolve()
   ]);
 }
 
@@ -234,12 +245,10 @@ function recordError(job: ScanJob, absPath: string, error: NodeJS.ErrnoException
   if (job.errors.length > 1000) job.errors.splice(0, job.errors.length - 1000);
 }
 
-// ===== Batched NDJSON writer =====
-// The previous implementation ran mkdir+appendFile twice per node (~600k
-// syscalls for a 100k-entry tree) and was the dominant scan cost. This writer
-// buffers lines in memory and flushes each touched file once per interval;
-// since a directory's children arrive as one worker batch, each
-// children/<hash>.ndjson is typically written exactly once per scan.
+// ===== Batched entries writer =====
+// Chunks are buffered in memory and appended to entries.bin in one write per
+// interval. Each chunk's offset is known when it is added (the file only
+// grows), so folders can point at their entries before they reach the disk.
 //
 // The appends run as sync calls on a dedicated worker thread. As fsp calls,
 // one flush queued thousands of appendFile on the shared libuv threadpool
@@ -248,9 +257,9 @@ function recordError(job: ScanJob, absPath: string, error: NodeJS.ErrnoException
 const WRITER_WORKER_SOURCE = `
 const { parentPort } = require("worker_threads");
 const fs = require("fs");
-parentPort.on("message", (writes) => {
+parentPort.on("message", ({ target, data }) => {
   try {
-    for (const [target, data] of writes) fs.appendFileSync(target, data);
+    fs.appendFileSync(target, data);
     parentPort.postMessage(null);
   } catch (error) {
     parentPort.postMessage({ message: error.message, code: error.code });
@@ -259,16 +268,19 @@ parentPort.on("message", (writes) => {
 `;
 
 class ScanWriter {
-  private nodeLines: string[] = [];
-  private childrenLines = new Map<string, string[]>();
+  private pending: Buffer[] = [];
   private bufferedBytes = 0;
   private writingBytes = 0;
+  /** Offset the next chunk gets: everything added so far, written or not. */
+  private nextOffset = 0;
+  /** Bytes known to be on disk. */
+  storedBytes = 0;
   /** Called after each flush lands, so a scan paused on backlog can resume. */
   onDrain: () => void = () => {};
   private flushChain: Promise<void> = Promise.resolve();
   private timer: ReturnType<typeof setInterval>;
   /** First failed write (e.g. ENOSPC). Fire-and-forget flushes must not
-   * reject unhandled — the crash handler would exit the whole server and
+   * reject unhandled: the crash handler would exit the whole server and
    * leave the scan's snapshot stuck at "running". scanTree polls this. */
   error: Error | null = null;
   private readonly onError: (error: Error) => void;
@@ -293,10 +305,10 @@ class ScanWriter {
     this.timer = setInterval(() => this.flushSafely(), 250);
   }
 
-  private write(writes: Array<[string, string]>): Promise<void> {
+  private write(data: Buffer): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       this.inFlight = { resolve, reject };
-      this.worker.postMessage(writes);
+      this.worker.postMessage({ target: entriesPath(this.scanId), data });
     });
   }
 
@@ -308,26 +320,16 @@ class ScanWriter {
     });
   }
 
-  add(node: ScanNode, parentPath: string | null): void {
-    this.addBlob(`${JSON.stringify(node)}\n`, parentPath);
-  }
-
-  /** Append a pre-serialized NDJSON chunk (one or many lines, one parent). */
-  addBlob(blob: string, parentPath: string | null): void {
-    if (!blob) return;
-    this.nodeLines.push(blob);
-    this.bufferedBytes += blob.length;
-    if (parentPath !== null) {
-      const target = childrenPath(this.scanId, parentPath);
-      let lines = this.childrenLines.get(target);
-      if (!lines) {
-        lines = [];
-        this.childrenLines.set(target, lines);
-      }
-      lines.push(blob);
-      this.bufferedBytes += blob.length;
-    }
+  /** Queues one chunk of encoded records; returns its offset in entries.bin. */
+  addChunk(body: Buffer, count: number): number {
+    const offset = this.nextOffset;
+    const header = chunkHeader(count, body.length);
+    this.pending.push(header, body);
+    const bytes = header.length + body.length;
+    this.nextOffset += bytes;
+    this.bufferedBytes += bytes;
     if (this.bufferedBytes >= 8 * 1024 * 1024) this.flushSafely();
+    return offset;
   }
 
   /** Bytes produced but not yet on disk (buffered plus being written). */
@@ -336,23 +338,17 @@ class ScanWriter {
   }
 
   flush(): Promise<void> {
-    if (!this.nodeLines.length && !this.childrenLines.size) return this.flushChain;
-    const nodeLines = this.nodeLines;
-    const childrenLines = this.childrenLines;
+    if (!this.pending.length) return this.flushChain;
+    const pending = this.pending;
     const size = this.bufferedBytes;
-    this.nodeLines = [];
-    this.childrenLines = new Map();
+    this.pending = [];
     this.bufferedBytes = 0;
     this.writingBytes += size;
 
     this.flushChain = this.flushChain.catch(() => {}).then(async () => {
       try {
-        const writes: Array<[string, string]> = [];
-        if (nodeLines.length) writes.push([nodesPath(this.scanId), nodeLines.join("")]);
-        for (const [target, lines] of childrenLines) {
-          writes.push([target, lines.join("")]);
-        }
-        await this.write(writes);
+        await this.write(Buffer.concat(pending, size));
+        this.storedBytes += size;
       } finally {
         this.writingBytes -= size;
         this.onDrain();
@@ -376,8 +372,8 @@ interface WorkerDirMessage {
   type: "dir";
   taskId: number;
   dirPath: string;
-  /** Pre-serialized NDJSON lines for every entry in this chunk. */
-  blob: string;
+  /** Encoded records for every entry in this chunk (see scan-store.ts). */
+  body: Uint8Array | null;
   /** Directory entries only — the ones the main thread must track. */
   dirEntries: Array<{ name: string; mtimeMs: number }>;
   entryCount: number;
@@ -440,7 +436,6 @@ async function scanTree(job: ScanJob, options: ScanOptions): Promise<void> {
 
   let failWrite: (error: Error) => void = () => {};
   const writer = new ScanWriter(job.id, (error) => failWrite(error));
-  writer.add(rootNode, null);
 
   if (rootNode.kind !== "directory" || options.maxDepth < 1) {
     await writer.close();
@@ -478,6 +473,7 @@ async function scanTree(job: ScanJob, options: ScanOptions): Promise<void> {
     // the directories already queued to it (up to 16 apiece, some huge).
     job.abort = () => void finish(new ScanCancelled());
     writer.onDrain = () => {
+      job.storedBytes = writer.storedBytes;
       if (settled) return;
       if (!job.cancelled) {
         dispatch();
@@ -559,7 +555,10 @@ async function scanTree(job: ScanJob, options: ScanOptions): Promise<void> {
       if (message.entryCount && parentNode) {
         broadcastLog(job, "scan", dirPath, { path: dirPath, depth });
 
-        writer.addBlob(message.blob, dirPath);
+        if (message.body) {
+          const body = Buffer.from(message.body.buffer, message.body.byteOffset, message.body.byteLength);
+          addChunk(job.chunks, dirPath, writer.addChunk(body, message.entryCount));
+        }
         parentNode.totalChildren += message.entryCount;
         job.entriesScanned += message.entryCount;
         job.filesScanned += message.fileCount;
@@ -570,10 +569,10 @@ async function scanTree(job: ScanJob, options: ScanOptions): Promise<void> {
         if (job.errors.length > 1000) job.errors.splice(0, job.errors.length - 1000);
 
         for (const dirEntry of message.dirEntries) {
-          const childPath = path.join(dirPath, dirEntry.name);
+          const dirChildPath = childPath(dirPath, dirEntry.name);
           job.dirsScanned += 1;
-          job.dirs.set(childPath, {
-            path: childPath,
+          job.dirs.set(dirChildPath, {
+            path: dirChildPath,
             parentPath: dirPath,
             name: dirEntry.name,
             kind: "directory",
@@ -583,7 +582,7 @@ async function scanTree(job: ScanJob, options: ScanOptions): Promise<void> {
             modifiedAt: dirEntry.mtimeMs
           });
           if (depth + 1 < options.maxDepth) {
-            queue.push({ dirPath: childPath, depth: depth + 1 });
+            queue.push({ dirPath: dirChildPath, depth: depth + 1 });
           }
         }
 
@@ -674,6 +673,8 @@ export async function createScanJob(payload: CreateScanPayload): Promise<ScanJob
     cancelled: false,
     abort: null,
     dirs: new Map(),
+    chunks: new Map(),
+    storedBytes: 0,
     snapshotTimer: null,
     snapshotWrite: Promise.resolve(),
     lastBroadcastAt: 0,
@@ -681,8 +682,7 @@ export async function createScanJob(payload: CreateScanPayload): Promise<ScanJob
   };
 
   await fsp.mkdir(scanDir(id), { recursive: true });
-  await fsp.mkdir(childrenRoot(id), { recursive: true });
-  await fsp.writeFile(nodesPath(id), "");
+  await fsp.writeFile(entriesPath(id), "");
   await fsp.writeFile(ownerPath(id), JSON.stringify({ pid: process.pid }));
   jobs.set(id, job);
   await queueSnapshotWrite(job);
@@ -703,7 +703,7 @@ export async function createScanJob(payload: CreateScanPayload): Promise<ScanJob
       await queueSnapshotWrite(job, { includeDirs: true }).catch(() => {
         unpersistedMetas.set(id, makeMeta(job));
       });
-      cacheDirsForScan(id, job.dirs); // free navigation on the scan just taken
+      cacheIndexForScan(id, { dirs: job.dirs, chunks: job.chunks }); // free navigation on the scan just taken
       jobs.delete(id);
     })
     .catch(async (error: Error) => {
@@ -724,7 +724,7 @@ export async function createScanJob(payload: CreateScanPayload): Promise<ScanJob
       await queueSnapshotWrite(job, { includeDirs: true }).catch(() => {
         unpersistedMetas.set(id, makeMeta(job));
       });
-      cacheDirsForScan(id, job.dirs);
+      cacheIndexForScan(id, { dirs: job.dirs, chunks: job.chunks });
       jobs.delete(id);
     });
 
@@ -741,10 +741,10 @@ export async function cancelJob(id: string): Promise<ScanMeta | null> {
   return makeMeta(job);
 }
 
-// A scan store can be hundreds of thousands of files (one children file per
-// directory), so deleting it takes a while. Rename it out of the listing
-// first — instant, and the UI updates at once — then remove it in the
-// background. Leftovers from a quit mid-delete are swept on startup.
+// Stores from before the binary format held a file per folder, so deleting
+// one took minutes. Rename it out of the listing first (instant, and the UI
+// updates at once), then remove it in the background. Leftovers from a quit
+// mid-delete are swept on startup.
 const DELETING_PREFIX = ".deleting-";
 
 // fsp.rm queues one unlink per file on the shared libuv threadpool, so a 1M-file
@@ -814,17 +814,17 @@ export interface TrashApplied {
   scan: ScanMeta;
 }
 
-// Commits read-modify-write the same children files and dirs.json; one at a time.
+// Commits read-modify-write the same dirs.bin and meta; one at a time.
 let trashApplies: Promise<unknown> = Promise.resolve();
 
 /**
  * Takes paths that just went to Trash out of a scan: subtracts each one's size
  * from every folder above it and from the scan totals, drops trashed folders
- * from the dirs map, and records the paths so listings and the nodes.ndjson
- * readers skip them. A settled scan also gets its parent children files,
- * dirs.json and meta rewritten. A scan still running or saving is edited in
- * memory (job.dirs and its counters), which its final snapshot then writes;
- * its children files are left alone because the writer may still append.
+ * from the dirs index, and records the paths in trashed.json so every reader
+ * of entries.bin (listings, search, cleanup, file types) skips them; the
+ * entries themselves are never rewritten. A settled scan also gets dirs.bin
+ * and meta rewritten. A scan still running or saving is edited in memory
+ * (job.dirs and its counters), which its final snapshot then writes.
  * Returns null when nothing in the scan matched.
  */
 export function applyTrashToScan(id: string, paths: string[]): Promise<TrashApplied | null> {
@@ -837,7 +837,9 @@ async function applyTrash(id: string, paths: string[]): Promise<TrashApplied | n
   const job = jobs.get(id);
   const meta = job ? makeMeta(job) : await readPersistedMeta(id);
   if (!meta) return null;
-  const dirs = job ? job.dirs : await loadDirsMap(id);
+  const { index, limit } = await getScanIndex(id);
+  const dirs = index.dirs;
+  const alreadyTrashed = await trashedFilter(id);
 
   const requested = new Set(paths);
   // A path inside another trashed folder is already counted by that folder.
@@ -862,26 +864,24 @@ async function applyTrash(id: string, paths: string[]): Promise<TrashApplied | n
   const removed: string[] = [];
   const removedDirs = new Set<string>();
   for (const [parent, wanted] of byParent) {
-    const file = childrenPath(id, parent);
-    const records = await readNdjson<ScanNode>(file);
-    const kept = records.filter((record) => !wanted.has(record.path));
-    if (kept.length === records.length) continue;
+    const records = await readFolderEntries(entriesPath(id), offsetsOf(index.chunks.get(parent)), parent, limit);
+    let removedHere = 0;
     for (const record of records) {
-      if (!wanted.has(record.path)) continue;
+      if (!wanted.has(record.path) || alreadyTrashed(record.path)) continue;
       // Directory records keep the size they had when listed (0); the
-      // propagated total lives in dirs.json.
+      // propagated total lives in the dirs index.
       const size = record.kind === "directory" ? dirs.get(record.path)?.size ?? record.size ?? 0 : record.size || 0;
       for (let folder = dirs.get(parent); folder; folder = folder.parentPath ? dirs.get(folder.parentPath) : undefined) {
         folder.size = Math.max(0, folder.size - size);
       }
       freedBytes += size;
       removedEntries += 1;
+      removedHere += 1;
       removed.push(record.path);
       if (record.kind === "directory") removedDirs.add(record.path);
     }
     const parentNode = dirs.get(parent);
-    if (parentNode) parentNode.totalChildren = Math.max(0, parentNode.totalChildren - (records.length - kept.length));
-    if (!job) await writeAtomic(file, kept.map((record) => `${JSON.stringify(record)}\n`).join(""));
+    if (parentNode && removedHere) parentNode.totalChildren = Math.max(0, parentNode.totalChildren - removedHere);
   }
   if (!removed.length) return null;
 
@@ -901,7 +901,9 @@ async function applyTrash(id: string, paths: string[]): Promise<TrashApplied | n
       removedEntries += dir.totalChildren;
       dirsRemoved += 1;
       dirs.delete(dirPath);
+      index.chunks.delete(dirPath);
     }
+    delete index.owners;
   }
 
   if (job) {
@@ -910,8 +912,8 @@ async function applyTrash(id: string, paths: string[]): Promise<TrashApplied | n
     job.dirsScanned = Math.max(0, job.dirsScanned - dirsRemoved);
     job.filesScanned = Math.max(0, job.filesScanned - (removedEntries - dirsRemoved));
     await addTrashed(id, removed);
-    // Saving already (complete, final write queued): its dirs.json may have
-    // been serialized before these edits, so write the dirs map once more.
+    // Saving already (complete, final write queued): its dirs.bin may have
+    // been serialized before these edits, so write the index once more.
     if (job.status !== "running") await queueSnapshotWrite(job, { includeDirs: true }).catch(() => {});
     return { freedBytes, scan: makeMeta(job) };
   }
@@ -928,7 +930,7 @@ async function applyTrash(id: string, paths: string[]): Promise<TrashApplied | n
     }
   };
   await Promise.all([
-    writeNdjsonAtomic(dirsPath(id), dirs.values()),
+    writeDirsIndex(dirsIndexPath(id), index),
     writeAtomic(snapshotPath(id), JSON.stringify(updated)),
     addTrashed(id, removed)
   ]);
@@ -955,6 +957,7 @@ const CRASH_REPORT_MAX_AGE_MS = 14 * DAY_MS;
  * gigabytes and a million files, and it used to sit there until the next
  * scan, however long that took. Runs at startup and then hourly:
  * - scans older than the newest one (left by a crash or an interrupted run) go;
+ * - scans saved in the old NDJSON format go (they can't be read any more);
  * - the newest one goes once it is older than the keepScans setting; with
  *   "quit", a scan from an earlier session goes at startup (deleteScansForQuit
  *   is the normal path; this covers a crash or a forced quit);
@@ -971,8 +974,10 @@ export async function pruneScanData(options: { startup?: boolean } = {}): Promis
   for (const [index, scan] of scans.entries()) {
     if (scan.status === "running" || jobs.has(scan.id)) continue;
     const settledAt = Date.parse(scan.finishedAt || scan.startedAt) || now;
+    // Saved by a version before the binary store: unreadable now.
+    const legacy = !fs.existsSync(entriesPath(scan.id));
     const expired =
-      index > 0 || now - settledAt > maxAgeMs || (keep === "quit" && options.startup === true);
+      legacy || index > 0 || now - settledAt > maxAgeMs || (keep === "quit" && options.startup === true);
     if (!expired) continue;
     try {
       await deleteScan(scan.id);
@@ -1209,17 +1214,16 @@ function fallbackDirectoryNode(absPath: string, meta: ScanMeta): ScanNode {
   };
 }
 
-// Parsed dirs.json for finished scans, keyed by scan id. Streaming the file
-// per navigation request was O(file size) per click — 60s+ on multi-million
-// entry scans. Parsing once and caching makes navigation O(1) after a single
-// load; one slot is enough because the UI navigates one scan at a time.
+// Parsed dirs.bin for finished scans, keyed by scan id. Parsing once and
+// caching makes navigation O(1) after a single load; one slot is enough
+// because the UI navigates one scan at a time.
 const DIRS_CACHE_MAX = 1;
-const dirsCache = new Map<string, Map<string, ScanNode>>();
-const dirsCacheLoads = new Map<string, Promise<Map<string, ScanNode>>>();
+const dirsCache = new Map<string, ScanIndex>();
+const dirsCacheLoads = new Map<string, Promise<ScanIndex>>();
 
-export function cacheDirsForScan(id: string, dirs: Map<string, ScanNode>): void {
+export function cacheIndexForScan(id: string, index: ScanIndex): void {
   dirsCache.delete(id);
-  dirsCache.set(id, dirs);
+  dirsCache.set(id, index);
   while (dirsCache.size > DIRS_CACHE_MAX) {
     const oldest = dirsCache.keys().next().value;
     if (oldest === undefined) break;
@@ -1227,10 +1231,10 @@ export function cacheDirsForScan(id: string, dirs: Map<string, ScanNode>): void 
   }
 }
 
-export function loadDirsMap(id: string): Promise<Map<string, ScanNode>> {
+function loadScanIndex(id: string): Promise<ScanIndex> {
   const cached = dirsCache.get(id);
   if (cached) {
-    cacheDirsForScan(id, cached); // refresh LRU position
+    cacheIndexForScan(id, cached); // refresh LRU position
     return Promise.resolve(cached);
   }
   // Coalesce concurrent requests so a burst of clicks parses the file once.
@@ -1238,21 +1242,9 @@ export function loadDirsMap(id: string): Promise<Map<string, ScanNode>> {
   if (pending) return pending;
   const load = (async () => {
     try {
-      const map = new Map<string, ScanNode>();
-      const stream = fs.createReadStream(dirsPath(id), "utf8");
-      const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-      try {
-        for await (const line of lines) {
-          if (!line) continue;
-          const node = JSON.parse(line) as ScanNode;
-          map.set(node.path, node);
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        for (const node of await readJsonFile<ScanNode[]>(legacyDirsPath(id), [])) map.set(node.path, node);
-      }
-      cacheDirsForScan(id, map);
-      return map;
+      const index = (await readDirsIndex(dirsIndexPath(id))) ?? { dirs: new Map(), chunks: new Map() };
+      cacheIndexForScan(id, index);
+      return index;
     } finally {
       dirsCacheLoads.delete(id);
     }
@@ -1261,23 +1253,49 @@ export function loadDirsMap(id: string): Promise<Map<string, ScanNode>> {
   return load;
 }
 
+/** The folder index of a scan: live for a running one, from dirs.bin otherwise.
+ * `limit` is how much of entries.bin is safe to read. */
+async function getScanIndex(id: string): Promise<{ index: ScanIndex; limit: number }> {
+  const job = jobs.get(id);
+  if (job) return { index: { dirs: job.dirs, chunks: job.chunks }, limit: job.storedBytes };
+  return { index: await loadScanIndex(id), limit: Infinity };
+}
+
+export async function loadDirsMap(id: string): Promise<Map<string, ScanNode>> {
+  return (await getScanIndex(id)).index.dirs;
+}
+
+/**
+ * Calls `visit` for every entry of a scan (the root folder first), skipping
+ * nothing: callers filter trashed paths themselves. Folder nodes carry their
+ * propagated size from the dirs index.
+ */
+export async function forEachScanEntry(id: string, visit: (node: ScanNode) => void): Promise<void> {
+  scanDir(id);
+  const job = jobs.get(id);
+  const { index, limit } = await getScanIndex(id);
+  const meta = job ? makeMeta(job) : await readPersistedMeta(id);
+  if (!meta) throw notFound();
+  const root = index.dirs.get(meta.rootPath);
+  if (root) visit(root);
+  await forEachEntry(entriesPath(id), chunkOwners(index, !job), limit, (node) => {
+    visit(node.kind === "directory" ? index.dirs.get(node.path) ?? node : node);
+  });
+}
+
 export async function nodesToFolderPayload(id: string, requestedPath: string | null): Promise<FolderPayload> {
   const store = await getScanStore(id);
   const rootPath = store.meta.rootPath;
   const currentPath = requestedPath || rootPath;
-  let node: ScanNode | null = store.dirs?.get(currentPath) || null;
-  // Children files of a scan that was running when something went to Trash
-  // still list it; skip those (settled scans have them rewritten).
+  const { index, limit } = await getScanIndex(id);
+  const dirLookup = index.dirs;
+  // Entries are never rewritten after Trash; skip what went there.
   const isTrashed = await trashedFilter(id);
-  const childRecords = (await readNdjson<ScanNode>(childrenPath(id, currentPath))).filter((record) => !isTrashed(record.path));
-  let dirLookup = store.dirs;
+  const childRecords = (await readFolderEntries(entriesPath(id), offsetsOf(index.chunks.get(currentPath)), currentPath, limit)).filter(
+    (record) => !isTrashed(record.path)
+  );
 
-  if (!dirLookup) {
-    dirLookup = await loadDirsMap(id);
-    node = dirLookup.get(currentPath) || node;
-  }
-
-  if (!node) node = fallbackDirectoryNode(currentPath, store.meta);
+  const node = dirLookup.get(currentPath) || fallbackDirectoryNode(currentPath, store.meta);
   node.totalChildren = childRecords.length || node.totalChildren || 0;
 
   const children = childRecords
@@ -1315,19 +1333,16 @@ function fuzzyScore(text: string, query: string): number {
 }
 
 /**
- * Returns the subset of `paths` that are NOT recorded in the scan's node
- * index. Used to scope destructive operations (Trash) to paths the scan
- * actually produced, so the API can't be used against arbitrary files.
- *
- * Each path is looked up in its parent's children file, which holds just that
- * folder's entries. Streaming nodes.ndjson instead took 7-15 s per Move to Bin
- * on a 4M-entry scan (1.4 GB); it remains only as a fallback for paths the
- * children lookup misses.
+ * Returns the subset of `paths` that are NOT recorded in the scan. Used to
+ * scope destructive operations (Trash) to paths the scan actually produced, so
+ * the API can't be used against arbitrary files. Each path is looked up among
+ * its parent folder's entries.
  */
 export async function findPathsMissingFromScan(id: string, paths: string[]): Promise<string[]> {
   const meta = await getScanMeta(id); // 404s for unknown scans
   const wanted = new Set(paths);
-  wanted.delete(meta.rootPath); // the root itself is recorded in nodes.ndjson only
+  wanted.delete(meta.rootPath);
+  const { index, limit } = await getScanIndex(id);
 
   const byParent = new Map<string, string[]>();
   for (const target of wanted) {
@@ -1337,27 +1352,12 @@ export async function findPathsMissingFromScan(id: string, paths: string[]): Pro
     byParent.set(parent, list);
   }
   for (const [parent, targets] of byParent) {
-    const siblings = await readNdjson<ScanNode>(childrenPath(id, parent));
+    const siblings = await readFolderEntries(entriesPath(id), offsetsOf(index.chunks.get(parent)), parent, limit);
     const recorded = new Set(siblings.map((node) => node.path));
     for (const target of targets) {
       if (recorded.has(target)) wanted.delete(target);
     }
   }
-  if (!wanted.size) return [];
-
-  const stream = fs.createReadStream(nodesPath(id), "utf8");
-  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  for await (const line of lines) {
-    if (!wanted.size) break;
-    if (!line) continue;
-    try {
-      const node = JSON.parse(line) as ScanNode;
-      wanted.delete(node.path);
-    } catch {
-      // Ignore malformed partial records from interrupted scans.
-    }
-  }
-  stream.destroy();
   return Array.from(wanted);
 }
 
@@ -1389,18 +1389,18 @@ export async function searchScan(id: string, query: string | null, limit = 80): 
     if (score <= 0) return;
     const rank = nameLower.startsWith(lowered) ? 0 : 1;
     matches.push({ node, score, rank });
-    matches.sort(compareSearchMatches);
-    if (matches.length > limit * 4) matches.length = limit * 2;
+    // Sorting on every match made a broad query over millions of entries take
+    // minutes; trimming only when the buffer overflows keeps the same top hits.
+    if (matches.length > limit * 4) {
+      matches.sort(compareSearchMatches);
+      matches.length = limit * 2;
+    }
   }
 
   const isTrashed = await trashedFilter(id);
-  const stream = fs.createReadStream(nodesPath(id), "utf8");
-  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  for await (const line of lines) {
-    if (!line) continue;
-    const node = JSON.parse(line) as ScanNode;
+  await forEachScanEntry(id, (node) => {
     if (!isTrashed(node.path)) consider(node);
-  }
+  });
 
   return {
     scan: meta,

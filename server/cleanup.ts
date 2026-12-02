@@ -2,14 +2,12 @@ import fs from "fs";
 import fsp from "fs/promises";
 import os from "os";
 import path from "path";
-import readline from "readline";
 import crypto from "crypto";
 import { execFile } from "child_process";
 import type { CleanupResponse, CleanupSuggestion, ScanNode } from "../shared/types";
-import { nodesPath } from "./fs-utils";
 import { trashedFilter } from "./trashed";
 import { classifyFileName } from "./file-classify";
-import { getScanMeta, getScanStore, loadDirsMap } from "./scan-engine";
+import { forEachScanEntry, getScanMeta, loadDirsMap } from "./scan-engine";
 
 // Everything here is a suggestion the UI can move to Trash in one click, so
 // it errs towards missing things rather than offering something that cannot
@@ -157,8 +155,6 @@ async function fullHash(filePath: string): Promise<string | null> {
 }
 
 async function loadDirNodes(id: string): Promise<ScanNode[]> {
-  const store = await getScanStore(id);
-  if (store.dirs) return Array.from(store.dirs.values());
   return Array.from((await loadDirsMap(id)).values());
 }
 
@@ -331,18 +327,9 @@ export async function suggestCleanup(id: string): Promise<CleanupResponse> {
   const oldLogPaths: string[] = [];
 
   const isTrashed = await trashedFilter(id);
-  const stream = fs.createReadStream(nodesPath(id), "utf8");
-  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  for await (const line of lines) {
-    if (!line) continue;
-    let node: ScanNode;
-    try {
-      node = JSON.parse(line) as ScanNode;
-    } catch {
-      continue;
-    }
-    if (!node || node.kind !== "file" || isTrashed(node.path)) continue;
-    if (isInsideSuggestedFolder(node.path) || isUnderGit(node.path)) continue;
+  await forEachScanEntry(id, (node) => {
+    if (!node || node.kind !== "file" || isTrashed(node.path)) return;
+    if (isInsideSuggestedFolder(node.path) || isUnderGit(node.path)) return;
 
     const classification = classifyFileName(node.name || node.path);
     // A file with no recorded mtime counts as new, never as old.
@@ -354,10 +341,10 @@ export async function suggestCleanup(id: string): Promise<CleanupResponse> {
         oldLogBytes += node.size || 0;
         oldLogPaths.push(node.path);
       }
-      continue;
+      return;
     }
 
-    if (!isUserArea(node.path)) continue;
+    if (!isUserArea(node.path)) return;
 
     if (classification.type === "archives" && node.size >= LARGE_ARCHIVE_BYTES && age >= NINETY_DAYS_MS) {
       archiveSuggestions.push({
@@ -370,13 +357,13 @@ export async function suggestCleanup(id: string): Promise<CleanupResponse> {
         category: "other",
         safe: false
       });
-      continue;
+      return;
     }
 
     if (node.size >= DUPLICATE_MIN_BYTES) {
       duplicateCandidates.push({ name: node.name, path: node.path, size: node.size, modifiedAt: node.modifiedAt });
     }
-  }
+  });
 
   const fileDuplicates = await findVerifiedFileDuplicates(duplicateCandidates);
 

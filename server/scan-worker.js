@@ -3,12 +3,12 @@
 // Sync-in-a-worker beats promise-based fs because each promise call pays a
 // threadpool round-trip; readdirSync/lstatSync go straight to the syscall.
 //
-// The worker also pre-serializes each entry's NDJSON line and posts one blob
-// string per directory instead of per-entry objects: file nodes are
-// write-only on the main thread (only directory nodes live in memory for
-// drill-down/size propagation), so shipping objects for them would only add
-// structured-clone and GC cost. Kept as plain JS so the same file runs under
-// tsx in dev and from compiled dist-server output.
+// The worker also encodes each entry as a binary record (see scan-store.ts)
+// and posts one transferred buffer per chunk instead of per-entry objects:
+// file nodes are write-only on the main thread (only directory nodes live in
+// memory for drill-down/size propagation), so shipping objects for them would
+// only add structured-clone and GC cost. Kept as plain JS so the same file
+// runs under tsx in dev and from compiled dist-server output.
 
 const fs = require("fs");
 const path = require("path");
@@ -20,6 +20,35 @@ const includeHidden = Boolean(workerData && workerData.includeHidden);
 // would otherwise walk and count twice.
 const skipPaths = new Set((workerData && workerData.skipPaths) || []);
 const CHUNK = 5000;
+// Record layout, shared with scan-store.ts: u8 kind, f64 size, f64 mtimeMs,
+// u16 name bytes, name.
+const KIND_CODES = { file: 0, directory: 1, symlink: 2, other: 3, inaccessible: 4 };
+const RECORD_FIXED_BYTES = 19;
+let scratch = Buffer.allocUnsafe(1024 * 1024);
+let used = 0;
+
+function writeRecord(kind, size, mtimeMs, name) {
+  const nameBytes = Buffer.byteLength(name);
+  const need = used + RECORD_FIXED_BYTES + nameBytes;
+  if (need > scratch.length) {
+    const next = Buffer.allocUnsafe(Math.max(scratch.length * 2, need));
+    scratch.copy(next, 0, 0, used);
+    scratch = next;
+  }
+  scratch.writeUInt8(KIND_CODES[kind], used);
+  scratch.writeDoubleLE(size, used + 1);
+  scratch.writeDoubleLE(mtimeMs, used + 9);
+  scratch.writeUInt16LE(nameBytes, used + 17);
+  scratch.write(name, used + RECORD_FIXED_BYTES, nameBytes, "utf8");
+  used = need;
+}
+
+function takeBody() {
+  const body = new Uint8Array(used);
+  body.set(scratch.subarray(0, used));
+  used = 0;
+  return body;
+}
 
 /**
  * @param {string} dirPath
@@ -34,7 +63,7 @@ function scanDirectory(dirPath, taskId) {
       type: "dir",
       taskId,
       dirPath,
-      blob: "",
+      body: null,
       dirEntries: [],
       entryCount: 0,
       fileCount: 0,
@@ -46,7 +75,7 @@ function scanDirectory(dirPath, taskId) {
     return;
   }
 
-  let lines = [];
+  used = 0;
   let dirEntries = [];
   let entryCount = 0;
   let fileCount = 0;
@@ -54,11 +83,12 @@ function scanDirectory(dirPath, taskId) {
   let entryErrors = [];
 
   const post = (done) => {
+    const body = takeBody();
     parentPort.postMessage({
       type: "dir",
       taskId,
       dirPath,
-      blob: lines.join(""),
+      body,
       dirEntries,
       entryCount,
       fileCount,
@@ -66,8 +96,7 @@ function scanDirectory(dirPath, taskId) {
       entryErrors,
       dirError: null,
       done
-    });
-    lines = [];
+    }, [body.buffer]);
     dirEntries = [];
     entryCount = 0;
     fileCount = 0;
@@ -108,20 +137,9 @@ function scanDirectory(dirPath, taskId) {
       });
     }
 
-    // Same node shape persistNode used to write; live totals for directories
-    // are overlaid from the in-memory dirs map on read (enrichNode).
-    lines.push(
-      `${JSON.stringify({
-        path: absPath,
-        parentPath: dirPath,
-        name,
-        kind,
-        size,
-        totalChildren: 0,
-        errorCount,
-        modifiedAt: mtimeMs
-      })}\n`
-    );
+    // Live totals for directories are overlaid from the in-memory dirs map
+    // on read (enrichNode).
+    writeRecord(kind, size, mtimeMs, name);
 
     entryCount += 1;
     if (kind === "file") {

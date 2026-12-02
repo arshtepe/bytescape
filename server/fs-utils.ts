@@ -2,8 +2,6 @@ import fs from "fs";
 import fsp from "fs/promises";
 import os from "os";
 import path from "path";
-import crypto from "crypto";
-import readline from "readline";
 import type { KeepScans, NodeKind, RootChoice } from "../shared/types";
 
 // Where scan data lives. Defaults to the OS temp dir, which is usually on the
@@ -139,61 +137,23 @@ export function ownerPath(id: string): string {
   return path.join(scanDir(id), "owner.json");
 }
 
-// One directory node per line. It used to be a single JSON array, which a
-// scan with millions of folders could not save: JSON.stringify ran past V8's
-// maximum string length, so dirs.json was never written and folder sizes were
-// lost on the next start.
-export function dirsPath(id: string): string {
-  return path.join(scanDir(id), "dirs.ndjson");
+/** Every entry of the scan, as binary chunks; see scan-store.ts. */
+export function entriesPath(id: string): string {
+  return path.join(scanDir(id), "entries.bin");
 }
 
-/** Pre-NDJSON scans; still read when dirs.ndjson is missing. */
-export function legacyDirsPath(id: string): string {
-  return path.join(scanDir(id), "dirs.json");
-}
-
-/** Streams `items` to `target` as NDJSON via a temp file, so no single string holds them all. */
-export async function writeNdjsonAtomic<T>(target: string, items: Iterable<T>): Promise<void> {
-  const tmp = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  const out = fs.createWriteStream(tmp, "utf8");
-  const failed = new Promise<never>((_resolve, reject) => out.on("error", reject));
-  const drained = () => Promise.race([new Promise<void>((resolve) => out.once("drain", () => resolve())), failed]);
-  let chunk: string[] = [];
-  for (const item of items) {
-    chunk.push(`${JSON.stringify(item)}\n`);
-    if (chunk.length >= 2000) {
-      if (!out.write(chunk.join(""))) await drained();
-      chunk = [];
-    }
-  }
-  if (chunk.length) out.write(chunk.join(""));
-  await Promise.race([new Promise<void>((resolve) => out.end(() => resolve())), failed]);
-  await fsp.rename(tmp, target);
+/** Folder index (sizes, totals, where each folder's entries are); see scan-store.ts. */
+export function dirsIndexPath(id: string): string {
+  return path.join(scanDir(id), "dirs.bin");
 }
 
 export function errorsPath(id: string): string {
   return path.join(scanDir(id), "errors.json");
 }
 
-export function nodesPath(id: string): string {
-  return path.join(scanDir(id), "nodes.ndjson");
-}
-
 /** Paths moved to Trash after the scan settled; see server/trashed.ts. */
 export function trashedPath(id: string): string {
   return path.join(scanDir(id), "trashed.json");
-}
-
-export function childrenRoot(id: string): string {
-  return path.join(scanDir(id), "children");
-}
-
-export function pathKey(absPath: string): string {
-  return crypto.createHash("sha1").update(absPath).digest("hex");
-}
-
-export function childrenPath(id: string, parentPath: string): string {
-  return path.join(childrenRoot(id), `${pathKey(parentPath)}.ndjson`);
 }
 
 export function expandHome(inputPath?: string | null): string {
@@ -273,22 +233,6 @@ export async function readJsonFile<T>(filePath: string, fallback: T): Promise<T>
     return JSON.parse(await fsp.readFile(filePath, "utf8")) as T;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return fallback;
-    throw error;
-  }
-}
-
-export async function readNdjson<T>(filePath: string): Promise<T[]> {
-  const records: T[] = [];
-  try {
-    const stream = fs.createReadStream(filePath, "utf8");
-    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-    for await (const line of lines) {
-      if (!line) continue;
-      records.push(JSON.parse(line) as T);
-    }
-    return records;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
 }
