@@ -159,12 +159,28 @@ export function trashedPath(id: string): string {
 export function expandHome(inputPath?: string | null): string {
   if (!inputPath || typeof inputPath !== "string") return os.homedir();
   if (inputPath === "~") return os.homedir();
-  if (inputPath.startsWith("~/")) return path.join(os.homedir(), inputPath.slice(2));
+  if (inputPath.startsWith("~/") || inputPath.startsWith("~\\")) return path.join(os.homedir(), inputPath.slice(2));
   return inputPath;
 }
 
-export function normalizeScanPath(inputPath?: string | null): string {
-  return path.resolve(expandHome(inputPath));
+/**
+ * Absolute path for a folder the user typed. Relative paths resolve against
+ * home, not process.cwd(): the packaged app's cwd is wherever it was launched
+ * from, and the Windows portable build runs from the temp folder it unpacks
+ * into. A bare drive ("C:") or drive-relative path ("C:Games") means the
+ * current folder on that drive to Windows, which is that same temp folder for
+ * the app's own drive, so it is read as the drive root instead.
+ */
+export function normalizeScanPath(inputPath?: string | null, platform: NodeJS.Platform = process.platform): string {
+  const expanded = expandHome(typeof inputPath === "string" ? inputPath.trim() : inputPath);
+  if (platform === "win32") {
+    const drive = /^[a-zA-Z]:(?![\\/])/.exec(expanded);
+    const rooted = drive ? `${drive[0]}\\${expanded.slice(2)}` : expanded;
+    const resolved = path.win32.resolve(os.homedir(), rooted);
+    // c:\ and C:\ are one drive; keep one spelling so a rescan matches it.
+    return /^[a-z]:/.test(resolved) ? resolved[0]!.toUpperCase() + resolved.slice(1) : resolved;
+  }
+  return path.posix.resolve(os.homedir(), expanded);
 }
 
 export async function pathExists(absPath: string): Promise<boolean> {
@@ -189,10 +205,10 @@ async function getWindowsDriveRoots(): Promise<RootChoice[]> {
 }
 
 export async function getRootChoices(): Promise<RootChoice[]> {
-  const roots: RootChoice[] = [
-    { label: "Home", path: os.homedir() },
-    { label: "Current project", path: process.cwd() }
-  ];
+  const roots: RootChoice[] = [{ label: "Home", path: os.homedir() }];
+  // In the desktop app cwd is not a project: the Windows portable build runs
+  // from its temp unpack folder. Only the browser build (npm start) offers it.
+  if (!process.versions.electron) roots.push({ label: "Current project", path: process.cwd() });
 
   if (process.platform === "win32") {
     const drives = await getWindowsDriveRoots();

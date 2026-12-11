@@ -258,6 +258,8 @@ export function AnalyzeScreen({
   };
 
   const isScanning = scan?.status === "running";
+  // Another folder typed or picked: the button starts a new scan, not a rescan.
+  const isNewTarget = Boolean(scan) && rootPathInput.trim() !== scan?.rootPath;
 
   // Stop is acknowledged at once; the scan reports "cancelled" a moment later
   // over the socket. Without this the button looked dead in between.
@@ -378,7 +380,7 @@ export function AnalyzeScreen({
           </label>
         ) : null}
         <button type="button" className="btn-primary" disabled={starting || isScanning} onClick={handleStart}>
-          <RescanIcon /> Rescan
+          <RescanIcon /> {isNewTarget ? "Scan" : "Rescan"}
         </button>
         {advanced && isScanning ? stopButton : null}
       </div>
