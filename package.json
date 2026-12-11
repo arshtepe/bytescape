@@ -79,7 +79,7 @@
     },
     "mac": {
       "icon": "build/icon.icns",
-      "identity": null,
+      "identity": "-",
       "target": [
         "dmg",
         "zip"
